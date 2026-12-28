@@ -1,0 +1,5 @@
+# Keep the course data, generated files and local project files out of Git.
+*
+!.gitignore
+!README.md
+!herbgraph_final.m
