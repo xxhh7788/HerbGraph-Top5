@@ -1,5 +1,5 @@
-# Keep the course data, generated files and local project files out of Git.
-*
-!.gitignore
-!README.md
-!herbgraph_final.m
+# 只跟踪最终模型及说明。课程数据、名称向量和 results/HerbGraph_final.csv 留在本地。
+/*
+!/.gitignore
+!/README.md
+!/herbgraph_final.m
