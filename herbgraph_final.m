@@ -1,9 +1,9 @@
 function file = herbgraph_final(source)
-% HERBGRAPH_FINAL  使用最终模型生成中药处方推荐提交文件。
+% HERBGRAPH_FINAL  双侧图正则化与语义融合模型（M100）。
 %   file = herbgraph_final()
 %   file = herbgraph_final('Herb_Recommendation_2026.zip')
 %   file = herbgraph_final('Herb_Recommendation_2026')
-% 返回唯一输出文件 results/HerbGraph_final.csv 的路径。
+% 返回唯一输出文件 results/HerbGraph_v8_Final_100.csv 的路径。
 here = fileparts(mfilename('fullpath'));
 if nargin<1 || isempty(source), source=''; end
 if isa(source,'string'), source=char(source); end
@@ -19,40 +19,111 @@ G.R = precision_kernel(G.B,zeros(size(G.B)),1.5,0);
 [G.topic,G.members] = topic_gram(size(X,2));
 G.topicR = precision_kernel(G.B,G.topic,.90,3.50);
 
+% 参照分支仅用于筛选重排候选。只输出融合与重排后的五味药。
 pred = recommend(X(tr,:),Y(tr,:),X(te,:),G,tr);
 folder = fullfile(here,'results');
 if ~exist(folder,'dir'), mkdir(folder); end
-file = fullfile(folder,'HerbGraph_final.csv');
+file = fullfile(folder,'HerbGraph_v8_Final_100.csv');
 write_predictions(file,te-1,pred-1,size(Y,2));
 fprintf('已写入 %s（%d 条）。\n',file,numel(te));
 end
 
-function edges=candidates(Q,A,B)
-% 对每条记录保留两组候选的交集，其余中药按各自的排名配对。
-% 用症状数、分歧数、重复度、药品对和症状组进行分层，不使用测试标签。
-n=size(A,1); ns=full(sum(Q,2));
-xa=true(n,5); xb=true(n,5);
-for j=1:5
-    xa(:,j)=~any(A(:,j)==B,2);
-    xb(:,j)=~any(B(:,j)==A,2);
+function pred=recommend(X,Y,Q,G,orig)
+% 参照分支给出每条记录的五个参照药品，融合分支给出全部中药的得分。
+P=15*blkdiag(G.R,diag([1,1,0]));
+reference=reference_model(X,Y,Q,P);
+s=fused_scores(X,Y,Q,G,orig);
+
+% 只考虑融合得分最高、参照分支也入选且训练出现率至少为 2% 的中药。
+freq=full(sum(Y,1))/size(Y,1);
+[~,order]=sort(s,2,'descend');
+candidates=order(:,1:5);
+H=order(:,6:20);
+row=(1:size(Q,1)).';
+lead=candidates(:,1);
+eligible=any(reference==lead,2) & reshape(freq(lead),[],1)>=.02;
+
+% 从第 6 至 20 名中排除参照药品，按出现率调整得分后选取替代药。
+idx=sub2ind(size(s),repmat(row,1,size(H,2)),H);
+adjusted=s(idx)./sqrt(.005+freq(H));
+for j=1:5, adjusted(H==reference(:,j))=-Inf; end
+[~,ix]=max(adjusted,[],2);
+novel=H(sub2ind(size(H),row,ix));
+
+% 排序时先把优先级取整到 1e-8 的精度，同分按原行序。
+% 每个症状组合只选最靠前的记录，在优先级最高的 100 条中各替换一味。
+gap=s(sub2ind(size(s),row,lead))-s(sub2ind(size(s),row,novel));
+priority=round(1e8*gap.*reshape(freq(lead),[],1).^.15);
+r=find(eligible);
+[~,ord]=sortrows([-priority(r),r]); r=r(ord);
+group=set_id(Q);
+[~,first]=unique(group(r),'first'); r=r(sort(first));
+K=100;
+assert(numel(r)>=K,'满足重排条件的记录不足，请核对课程数据。');
+r=r(1:K);
+pred=candidates;
+pred(r,:)=[candidates(r,2:5),novel(r)];
+assert(nnz(any(sort(pred,2)~=sort(candidates,2),2))==K,'重排记录数有误。');
 end
-[c,i]=find(xa.'); [d,r]=find(xb.');
-assert(isequal(i,r));
-m=numel(i);
-if m==0, edges=zeros(0,3); return; end
-ia=sub2ind([n,5],i,c); ib=sub2ind([n,5],i,d);
-cnt=sum(xa,2); ord=cumsum(xa,2); ord=ord(ia);
-id=set_id(Q); freq=accumarray(id,1);
-% Park-Miller 伪随机序列仅用来在各层中打破并列，跨平台可复算。
-seed=20261217;
-key=zeros(m+5*max(id),1);
-for j=1:numel(key)
-    seed=mod(48271*seed,2147483647); key(j)=seed;
+
+function top = reference_model(X,Y,Q,P)
+% 仅使用 X 和 Q 的症状频数及训练标签 Y，保留 Q 的实际重复次数。
+scale = shift_factor(X,Y,Q);
+[Q,~,restore] = unique(full(logical(Q)),'rows');
+Q = sparse(double(Q));
+L = full(sum(X,2));
+Lq = full(sum(Q,2));
+F = 2./(5+full(sum(Y,2)));
+Xn = spdiags(L.^(-0.5),0,numel(L),numel(L))*X;
+Qn = spdiags(Lq.^(-0.5),0,numel(Lq),numel(Lq))*Q;
+
+% 完全相同的症状和用药组合出现次数越多，每次在拟合中的权重越小。
+g = set_id([X Y]);
+copies = accumarray(g,1);
+u = double(copies(g)).^(-0.45);
+u = u/mean(u);
+D = spdiags(u,0,numel(u),numel(u));
+% 适度减小处方长度对训练目标的影响，实际评价仍使用官方完整分母。
+w = F.^0.35;
+T = spdiags(w/mean(w),0,numel(w),numel(w))*Y;
+A = design(X,L,0.35);
+V = design(Q,Lq,0.35);
+coef = (full(A.'*(D*A))+P)\full(A.'*(D*T));
+S = full(V*coef);
+
+top = zeros(size(Q,1),5);
+for i=1:192:size(Q,1)
+    rows = i:min(i+191,size(Q,1));
+    sim = Qn(rows,:)*Xn.';
+    W = (sim.^16)*D;
+    near = (full(W*T)+0.35*S(rows,:))./(full(sum(W,2))+0.35);
+    scores = (0.70*S(rows,:)+0.30*near).*scale;
+    top(rows,:) = select5(scores);
 end
-grp=key(m+5*(id(i)-1)+ord);
-M=[min(4,ns(i)),cnt(i),floor(log2(freq(id(i)))),A(ia),B(ib),grp,key(1:m)];
-[~,ix]=sortrows(M);
-edges=[i(ix),c(ix),B(ib(ix))];
+top = top(restore,:);
+end
+
+function scale = shift_factor(X,Y,Q)
+% 先对齐两批处方的样本量，再衡量各症状出现频率的变化。
+n = size(X,1);
+f = full(sum(X,1)).';
+t = full(sum(Q,1)).'*(n/size(Q,1));
+p = full(sum(Y,1)).';
+% 中心化的症状与药品共现矩阵，去除仅由边际频次产生的部分。
+H = full(X.'*Y)-f*p.'/n;
+H = (H./sqrt(f+25))./sqrt(p.'+100);
+v = (t-f)./sqrt(f+25);
+% 带正则化的最小二乘拟合。给低频症状和药品加平滑项。
+b1 = H.'*((H*H.'+0.5*eye(numel(f)))\v);
+b1 = 3*b1./sqrt(p+100);
+% 第二种估计按症状对数频率比求训练处方的平均变化量。
+d = log((t+25)./(f+25));
+r = (X*d)./full(sum(X,2));
+b2 = 4*(Y.'*(r-mean(r)))./(p+80);
+% 限制两项校正的范围，降低稀有症状造成的波动。
+b1 = min(0.4,max(-0.4,b1));
+b2 = min(0.4,max(-0.4,b2));
+scale = exp(0.8*b1+0.2*b2).';
 end
 
 function A=unit_rows(A)
@@ -91,7 +162,7 @@ M=full(A.'*(diagsp(u)*A))+lambda*blkdiag(P,diag([1,1,0]));
 S=D*(M\full(A.'*T));
 end
 
-function pred=recommend(X,Y,queries,G,orig)
+function scores=fused_scores(X,Y,queries,G,orig)
 % 压缩重复的查询只用于提速。漂移量先按完整批次计算，保留真实频次。
 f=full(sum(X,1)).';
 fq=full(sum(queries,1)).'*(size(X,1)/size(queries,1));
@@ -159,23 +230,8 @@ if any(sel)
     alt=neighbors(Xn,Qn(sel,:),L,Lq(sel),ut,Tt,alt,14,.60,.22-.12*ok,.15+.60*ok);
     score(sel,:)=score(sel,:)+gate(sel).*(alt-score(sel,:));
 end
-% 以修正前后的得分生成两组内部候选，并恢复测试集原有顺序。
-raw=select5(score);
-refined=adjust_semantics(X,Y,queries,Q,Lq,support,back,ratio,G,score,orig);
-adjusted=select5(refined);
-pred=raw(back,:);
-edges=candidates(queries,pred,adjusted(back,:));
-
-% 保留两组候选的共同中药。对分歧项按分层后的顺序做系统抽样，
-% 其中 round(0.49*m) 对沿用原候选，其余采用语义修正候选。
-m=size(edges,1);
-if m==0, return; end
-k=round(.49*m);
-phase=mod(1000003,m);
-keep=diff(floor(((0:m).'*k+phase)/m))==1;
-assert(sum(keep)==k);
-idx=sub2ind(size(pred),edges(~keep,1),edges(~keep,2));
-pred(idx)=edges(~keep,3);
+score=semantic_adjustment(X,Y,queries,Q,Lq,support,back,ratio,G,score,orig);
+scores=score(back,:);
 end
 
 function score=neighbors(Xn,Qn,L,Lq,u,T,base,pow,decay,mix,prior)
@@ -218,13 +274,13 @@ function [main,interaction]=pair_kernel(X,Q,L,Lq,u,T,P)
 % 显式的二阶特征为所有无序症状对。核技巧避免创建巨大而稀疏的特征表。
 % 两条记录的共同症状数为 k 时，共享的无序症状对恰有 k(k-1)/2 个。
 g=set_id(X);
-row_idx=accumarray(g,(1:numel(g)).',[],@min);
+first=accumarray(g,(1:numel(g)).',[],@min);
 mass=accumarray(g,u);
-J=sparse(g,(1:numel(g)).',1,numel(row_idx),numel(g));
+J=sparse(g,(1:numel(g)).',1,numel(first),numel(g));
 Z=full(J*T)./mass;
-A=design(X(row_idx,:),L(row_idx),.40); D=design(Q,Lq,.40);
-use=L(row_idx)>1;
-Xa=X(row_idx(use),:); La=L(row_idx(use));
+A=design(X(first,:),L(first),.40); D=design(Q,Lq,.40);
+use=L(first)>1;
+Xa=X(first(use),:); La=L(first(use));
 K=.15*pair_gram(Xa,Xa,La,La)+diagsp(1./mass(use));
 V=.15*pair_gram(Q,Xa,Lq,La);
 % 只对多症状部分分解正定矩阵。单症状不含任何二阶特征。
@@ -298,9 +354,9 @@ Ph=precision_kernel(G.H(use,use),association(Y(:,use),u,40),.06,.28);
 Ps=blkdiag(Ps,diag([1,1,0]));
 % 相同症状的正例质量与总质量可以分别相加，与逐条计算梯度等价。
 g=set_id(X);
-row_idx=accumarray(g,(1:numel(g)).',[],@min);
+first=accumarray(g,(1:numel(g)).',[],@min);
 J=sparse(g,1:numel(g),1,max(g),numel(g));
-A=A(row_idx,:);
+A=A(first,:);
 mass=full(J*(full(sum(T,2))./full(sum(Y,2))));
 hits=full(J*T(:,use));
 p=(.1+sum(hits,1))/(sum(mass)+.2);
@@ -325,7 +381,7 @@ end
 
 function b=training_bias(Y,orig)
 % 训练记录在相邻编号中存在集中重复。比较每味药在局部窗口和全局的频率。
-% 局部窗口只含训练集中的记录。测试编号完全不参与本步骤。
+% 局部窗口只含当前训练折中的记录。测试编号完全不参与本步骤。
 n=size(Y,1); p=full(sum(Y,1)).';
 assert(all(diff(orig)>0),'请按训练记录原始顺序拟合。');
 offset=-25:25;
@@ -434,7 +490,7 @@ Z=unit_rows(Z);
 T=Z*Z.';
 end
 
-function score=adjust_semantics(X,Y,queries,Q,Lq,counts,back,ratio,G,score,orig)
+function score=semantic_adjustment(X,Y,queries,Q,Lq,counts,back,ratio,G,score,orig)
 % 将整个查询批次用于无标签频率估计，同一组症状总是得到相同的预测。
 % 单症状分支。Z 表示症状在 59 个语义组中的成员关系，H1/H2 表示药品的两级特征。
 single=(Lq==1);
@@ -447,7 +503,7 @@ pop=full(sum(Y,1)).';
 typ=(Y.'*log(1+cnt(id)))./(pop+40);
 tilt=pop_standardize(typ,pop);
 score(single,:)=score(single,:).*(1+.30*soft).*exp(.05*tilt.');
-% 多症状分支。对局部集中出现的药品做小幅修正。
+% 多症状分支。对局部集中出现的中药做小幅修正。
 burst=burst_rate(Y,orig,pop);
 relief=pop_standardize(burst,pop);
 score(~single,:)=score(~single,:).*exp(min(.25,max(-.25,.03*relief.')));
@@ -514,6 +570,7 @@ end
 function [H1,H2,Zc,C1,C2]=lexical_features(a,b)
 % 固定的语言模型名称特征，行是语义组，列是词表 ID。没有测试处方或用户编号。
 % 两列对应两级主题相关性，未收录的药品保留训练模型打分。编号从 0 起。
+% 分组和两级相关性均直接写在本函数中，不依赖外部对照表。
 groups={
     [67 69 83], [22 54 56 75 76 80 103 119 133 221 227 234];
     [22 54 67 80], [21 45 56 60 69 76 83 97 112 123 133 166];

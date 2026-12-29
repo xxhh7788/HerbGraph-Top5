@@ -1,4 +1,4 @@
-# 只跟踪最终模型及说明。课程数据、名称向量和 results/HerbGraph_final.csv 留在本地。
+# 只跟踪最终模型及说明。课程数据、名称向量和 results/HerbGraph_v8_Final_100.csv 留在本地。
 /*
 !/.gitignore
 !/README.md
